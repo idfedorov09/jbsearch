@@ -10,6 +10,7 @@ const { pathToFileURL, fileURLToPath } = require('node:url');
 const { spawn } = require('node:child_process');
 const { parentPort, workerData } = require('node:worker_threads');
 const { acceptsFile, iterateMatches, isPathWithin, splitPatterns } = require('./matcher');
+const { orderedReads } = require('./ordered-reads');
 const { isConfirmedZip } = require('./zip');
 const { PROBE_BYTES, classifyBytes } = require('./binary');
 
@@ -258,7 +259,7 @@ async function scanDocument(document, root, filePath) {
   });
 }
 
-async function scanDisk(filePath, root, cleanDocument = cleanDocuments.get(filePath)) {
+async function prepareDisk(filePath, root, cleanDocument = cleanDocuments.get(filePath)) {
   if (cancelled || limit || seen.has(filePath)) return;
   seen.add(filePath);
   const relativePath = root ? path.relative(root.path, filePath).replace(/\\/g, '/') :
@@ -270,13 +271,11 @@ async function scanDisk(filePath, root, cleanDocument = cleanDocuments.get(fileP
   )
     return;
   if (cleanDocument?.encoding && !supportedEncodings.has(cleanDocument.encoding)) {
-    skip('encoding', filePath, { root });
-    return;
+    return () => skip('encoding', filePath, { root });
   }
   const snapshot = snapshots.get(filePath);
   if (snapshot) {
-    await scanDocument(snapshot, root, filePath);
-    return;
+    return () => scanDocument(snapshot, root, filePath);
   }
   try {
     // rg does not follow symlinks. lstat also covers replacement of an enumerated
@@ -293,37 +292,39 @@ async function scanDisk(filePath, root, cleanDocument = cleanDocuments.get(fileP
         if (!sameFile(opened, await handle.stat()) || !sameFile(opened, await fs.lstat(filePath)))
           throw new Error('The file changed while it was being searched.');
       };
-      // Confirm supported containers before the text-size limit, using bounded
-      // reads from this same handle rather than loading large archives.
-      if (await isConfirmedZip(handle, opened.size)) {
-        await assertUnchanged();
-        skip('binary', filePath, { root, blocking: false, format: 'ZIP' });
-        return;
+      // Reuse one bounded prefix for ZIP, binary detection and decoding.
+      // For small files, include the growth sentinel in this first read.
+      const small = opened.size <= PROBE_BYTES;
+      const initial = Buffer.allocUnsafe(small ? opened.size + 1 : PROBE_BYTES);
+      let count = 0;
+      while (count < initial.length) {
+        const { bytesRead } = await handle.read(initial, count, initial.length - count, count);
+        if (!bytesRead) break;
+        count += bytesRead;
+        if (small && count >= opened.size) break;
       }
-      const probe = Buffer.allocUnsafe(Math.min(opened.size, PROBE_BYTES));
-      let probeLength = 0;
-      while (probeLength < probe.length) {
-        const { bytesRead } = await handle.read(probe, probeLength, probe.length - probeLength, probeLength);
-        if (!bytesRead) throw new Error('The file changed while it was being inspected.');
-        probeLength += bytesRead;
+      if (count !== Math.min(opened.size, PROBE_BYTES))
+        throw new Error('The file changed while it was being inspected.');
+      const probe = initial.subarray(0, count);
+      if (await isConfirmedZip(handle, opened.size, probe)) {
+        await assertUnchanged();
+        return () => skip('binary', filePath, { root, blocking: false, format: 'ZIP' });
       }
       const prefix = classifyBytes(probe);
       const explicitWide = ['utf16le', 'utf16be'].includes(cleanDocument?.encoding);
       if (prefix.kind !== 'unknown' && !(explicitWide && prefix.kind === 'encoding')) {
         await assertUnchanged();
-        skip(prefix.kind === 'binary' ? 'binary' : 'encoding', filePath, {
+        return () => skip(prefix.kind === 'binary' ? 'binary' : 'encoding', filePath, {
           root, blocking: prefix.kind !== 'binary', format: prefix.format
         });
-        return;
       }
       if (opened.size > maxBytes) {
-        skip('tooLarge', filePath, { root });
-        return;
+        return () => skip('tooLarge', filePath, { root });
       }
       // Read at most the observed size plus one byte, even if a file grows.
-      const buffer = Buffer.allocUnsafe(opened.size + 1);
-      let count = 0;
-      while (count < buffer.length) {
+      const buffer = small ? initial : Buffer.allocUnsafe(opened.size + 1);
+      if (!small) probe.copy(buffer);
+      while (!small && count < buffer.length) {
         const { bytesRead } = await handle.read(buffer, count, buffer.length - count, count);
         if (!bytesRead) break;
         count += bytesRead;
@@ -331,12 +332,11 @@ async function scanDisk(filePath, root, cleanDocument = cleanDocuments.get(fileP
       if (count !== opened.size) throw new Error('The file changed while it was being searched.');
       await assertUnchanged();
       const bytes = buffer.subarray(0, count);
-      const classification = classifyBytes(bytes);
+      const classification = small ? prefix : classifyBytes(bytes);
       if (classification.kind !== 'unknown' && !(explicitWide && classification.kind === 'encoding')) {
-        skip(classification.kind === 'binary' ? 'binary' : 'encoding', filePath, {
+        return () => skip(classification.kind === 'binary' ? 'binary' : 'encoding', filePath, {
           root, blocking: classification.kind !== 'binary', format: classification.format
         });
-        return;
       }
       let text;
       try {
@@ -349,14 +349,13 @@ async function scanDisk(filePath, root, cleanDocument = cleanDocuments.get(fileP
           throw new Error('The disk BOM conflicts with the document encoding.');
         text = (explicitWide ? losslessDecoder(cleanDocument.encoding) : decoder).decode(bytes);
       } catch {
-        skip('encoding', filePath, { root });
-        return;
+        return () => skip('encoding', filePath, { root });
       }
       const diskByteHash = createHash('sha256').update(bytes).digest('hex');
       const diskBaseline = { origin: 'disk', uri: pathToFileURL(filePath).toString(), mtimeMs: opened.mtimeMs, fileSize: opened.size,
         ctimeMs: opened.ctimeMs, dev: opened.dev, ino: opened.ino, byteHash: diskByteHash,
         linkPolicy: fsConstants.O_NOFOLLOW ? 'no-follow' : 'identity-validated' };
-      await scanText(text, {
+      const metadata = {
         uri: pathToFileURL(filePath).toString(),
         fsPath: filePath,
         relativePath,
@@ -372,12 +371,13 @@ async function scanDisk(filePath, root, cleanDocument = cleanDocuments.get(fileP
         diskByteHash,
         diskLinkPolicy: diskBaseline.linkPolicy,
         diskBaseline
-      });
+      };
+      return () => scanText(text, metadata);
     } finally {
       await handle.close();
     }
   } catch (error) {
-    skip('unreadable', filePath, { root, error });
+    return () => skip('unreadable', filePath, { root, error });
   }
 }
 
@@ -398,7 +398,7 @@ async function checkUnenumeratedDocument(document, root, filePath) {
   }
 }
 
-function enumerationArgs(root) {
+function enumerationArgs(root, candidates) {
   const args = [
     '--files',
     '--null',
@@ -427,13 +427,30 @@ function enumerationArgs(root) {
       args.push('--glob', `!${pattern}`);
     }
   }
+  if (candidates) {
+    // Positive --glob rules override ignores. A type only narrows the files
+    // that survive normal ignore processing. Never pass a pattern as a name.
+    const names = new Set();
+    let depth = 0, size = 0;
+    for (const file of candidates) {
+      depth = Math.max(depth, path.relative(root.path, file).split(path.sep).length);
+      const name = path.basename(file);
+      if (!names.has(name)) size += name.length + 24;
+      names.add(name);
+    }
+    args.push('--max-depth', String(depth));
+    if (size <= 4096 && [...names].every(name => /^[a-zA-Z0-9_.-]+$/.test(name))) {
+      for (const name of names) args.push('--type-add', 'jbopen:' + name);
+      args.push('--type', 'jbopen');
+    }
+  }
   args.push('--', '.');
   return args;
 }
 
-async function enumerate(root, visit) {
+async function enumerate(root, visit, { candidates, drain } = {}) {
   if (cancelled || limit) return;
-  const process = spawn(rgPath, enumerationArgs(root), {
+  const process = spawn(rgPath, enumerationArgs(root, candidates), {
     cwd: root.path,
     shell: false,
     windowsHide: true,
@@ -458,7 +475,12 @@ async function enumerate(root, visit) {
       while ((delimiter = pending.indexOf(0, offset)) !== -1) {
         const name = pending.subarray(offset, delimiter).toString('utf8');
         offset = delimiter + 1;
-        if (name) await visit(path.resolve(root.path, name));
+        if (name) {
+          const file = path.resolve(root.path, name);
+          if (candidates) {
+            if (candidates.has(file)) visit(file);
+          } else await visit(file);
+        }
         if (cancelled || limit) {
           process.kill();
           break;
@@ -467,6 +489,8 @@ async function enumerate(root, visit) {
       pending = Buffer.from(pending.subarray(offset));
       if (cancelled || limit) break;
     }
+    // Commit the last reads before reporting the enumerator's final status.
+    if (drain) await drain();
     const { code, signal, error } = await closed;
     if (error) throw error;
     if (!cancelled && !limit && (signal || (code !== 0 && code !== 1) || pending.length || stderr.trim())) {
@@ -489,11 +513,20 @@ async function main() {
     // documents outside the workspace and untitled buffers remain searchable.
     const eligible = new Set();
     if (request.respectExcludes !== false && rgPath) {
-      for (const root of roots)
-        await enumerate(root, async (filePath) => {
-          if (rootFor(filePath) === root) eligible.add(filePath);
-        });
+      const byRoot = new Map();
+      for (const document of request.documents) {
+        const file = documentPath(document);
+        const root = file && rootFor(file);
+        if (!root) continue;
+        if (!byRoot.has(root)) byRoot.set(root, new Set());
+        byRoot.get(root).add(path.resolve(file));
+      }
+      for (const [root, files] of byRoot)
+        await enumerate(root, file => eligible.add(file), { candidates: files });
     }
+    // A document without a URI uses the path as its identity. Do not
+    // consume prepareDisk's path key before it has read that document.
+    const visitedDocuments = new Set();
     for (const document of request.documents) {
       if (cancelled || limit) break;
       const filePath = documentPath(document);
@@ -509,24 +542,30 @@ async function main() {
         continue;
       }
       const identity = document.uri || filePath;
-      if (seen.has(identity)) continue;
-      seen.add(identity);
-      if (filePath && document.isDirty === false && request.sourcePolicy === 'disk-clean-buffers-dirty')
-        await scanDisk(filePath, root, document);
-      else await scanDocument(document, root, filePath);
+      if (visitedDocuments.has(identity)) continue;
+      visitedDocuments.add(identity);
+      if (filePath && document.isDirty === false && request.sourcePolicy === 'disk-clean-buffers-dirty') {
+        const apply = await prepareDisk(filePath, root, document);
+        if (apply) await apply();
+      } else await scanDocument(document, root, filePath);
     }
   } else {
     for (const root of roots) {
       if (cancelled || limit) break;
       if (request.scope?.kind === 'folder' && !insideScope(root.path, root)) continue;
-      await enumerate(root, (filePath) => {
-        // Nested workspace folders have their own configuration and ignore
-        // policy. Let their own enumeration own the file; a parent listing
-        // must not bypass a child folder's excludes. An explicit Folder scope
-        // intentionally uses that selected folder's relative paths/settings.
-        if (request.scope?.kind !== 'folder' && rootFor(filePath) !== root) return;
-        return scanDisk(filePath, root);
-      });
+      const reads = orderedReads(file => prepareDisk(file, root), maxBytes, () => cancelled || limit);
+      try {
+        await enumerate(root, (filePath) => {
+          // Nested workspace folders have their own configuration and ignore
+          // policy. Let their own enumeration own the file; a parent listing
+          // must not bypass a child folder's excludes. An explicit Folder scope
+          // intentionally uses that selected folder's relative paths/settings.
+          if (request.scope?.kind !== 'folder' && rootFor(filePath) !== root) return;
+          return reads.push(filePath);
+        }, { drain: reads.drain });
+      } finally {
+        await reads.close();
+      }
     }
     if (!cancelled && !limit) {
       for (const document of request.documents) {

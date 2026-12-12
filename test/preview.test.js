@@ -334,3 +334,105 @@ test('grammar injections target descendants and match highlights survive missing
   assert.deepEqual(output.lines[0].highlights, [{ start: 1, end: 4, selected: true }]);
   assert.match(output.note, /Active theme unavailable/);
 });
+
+test('overlapping previews reuse only completed TextMate work and rebuild highlights', async () => {
+  const calls = [];
+  const f = tokenLimitFixture((text, state) => {
+    calls.push(text);
+    return { tokens: new Uint32Array([0, 2 << 15]), ruleStack: { text } };
+  });
+  const resources = await f.provider.load();
+  const grammar = await resources.registry.loadGrammar();
+  resources.registry.loadGrammar = async () => grammar;
+  f.provider.load = async () => resources;
+  f.document.text = Array.from({ length: 200 }, (_, i) => 'line ' + i).join('\n');
+  const row = line => ({ id: String(line), range: {
+    start: { line, character: 0 }, end: { line, character: 4 }
+  } });
+  const rows = [row(50), row(51)];
+  await f.provider.render(f.document, rows[0], rows);
+  assert.equal(calls.length, 85);
+  const output = await f.provider.render(f.document, rows[1], rows);
+  assert.equal(calls.length, 86);
+  assert.equal(output.lines.find(line => line.number === 51).highlights[0].selected, false);
+  assert.equal(output.lines.find(line => line.number === 52).highlights[0].selected, true);
+  f.document.version++;
+  await f.provider.render(f.document, rows[0], rows);
+  assert.equal(calls.length, 171);
+  f.provider.invalidate();
+  await f.provider.render(f.document, rows[0], rows);
+  assert.equal(calls.length, 256);
+  f.document.text = 'different';
+  const edited = await f.provider.render(f.document, row(0), []);
+  assert.equal(calls.at(-1), 'different');
+  assert.equal(edited.lines[0].tokens[0].text, 'different');
+  f.provider.dispose();
+  assert.equal(f.provider.syntax, undefined);
+});
+
+test('a timed-out parse is retried on the next render without reusing its incomplete state', async () => {
+  let attempts = 0;
+  const partial = {};
+  const f = tokenLimitFixture((text, state) => {
+    assert.notEqual(state, partial);
+    attempts++;
+    return { stoppedEarly: attempts < 3, ruleStack: attempts < 3 ? partial : {}, tokens: new Uint32Array([0, 0]) };
+  });
+  const resources = await f.provider.load(), grammar = await resources.registry.loadGrammar();
+  resources.registry.loadGrammar = async () => grammar;
+  f.provider.load = async () => resources;
+  assert.equal((await f.provider.render(f.document, f.result)).retrySyntax, true);
+  assert.equal((await f.provider.render(f.document, f.result)).retrySyntax, false);
+  assert.equal(attempts, 4);
+  f.provider.dispose();
+});
+
+test('syntax cache caps line count and bytes, and long lines stay plain without a retry', async () => {
+  const f = tokenLimitFixture(() => ({ stoppedEarly: false, tokens: new Uint32Array([0, 0]), ruleStack: {} }));
+  const resources = await f.provider.load(), grammar = await resources.registry.loadGrammar();
+  resources.registry.loadGrammar = async () => grammar;
+  f.provider.load = async () => resources;
+  f.document.text = 'short\n'.repeat(300);
+  const row = { ...f.result, range: { start: { line: 250, character: 0 }, end: { line: 250, character: 2 } } };
+  await f.provider.render(f.document, row);
+  assert.equal(f.provider.syntax.entries.size, 128);
+  grammar.tokenizeLine2 = () => ({ stoppedEarly: false, tokens: new Uint32Array(4096), ruleStack: {} });
+  f.document.version++;
+  await f.provider.render(f.document, row);
+  assert.ok(f.provider.syntax.entries.size <= 16);
+  assert.ok(f.provider.syntax.bytes <= 256 * 1024);
+  f.document.text = 'x'.repeat(20000);
+  const plain = await f.provider.render(f.document, f.result);
+  assert.equal(plain.retrySyntax, false);
+  assert.match(plain.note, /tokenization limit/);
+  f.provider.dispose();
+});
+
+test('a modal retries timed-out syntax once and drops obsolete retries', async t => {
+  const { SearchController } = require('../src/controller');
+  for (const obsolete of [false, true]) {
+    await t.test(obsolete ? 'document changed' : 'still selected', async () => {
+      const controller = Object.create(SearchController.prototype);
+      const document = { version: 1 }, sent = [], first = Promise.withResolvers();
+      const match = { id: 'match', uri: 'file:///sample.js', source: 'snapshot' };
+      const session = { id: 's', generation: 4, previewRevision: 0, results: [match],
+        panels: new Set([{ webview: { postMessage(message) {
+          sent.push(message);
+          first.resolve();
+        } } }]) };
+      Object.assign(controller, {
+        sessions: new Map([[session.id, session]]),
+        v: { Uri: { parse: uri => uri } },
+        openDocument: async () => document,
+        notify() {}, snapshotLimit: () => 4096,
+        preview: { render: async () => ({ retrySyntax: true, lines: [] }) }
+      });
+      const selecting = controller.select(session, 'match');
+      await first.promise;
+      if (obsolete) document.version++;
+      await selecting;
+      assert.equal(sent.length, obsolete ? 1 : 2);
+      if (!obsolete) assert.equal(sent[1].preview.preserveScroll, true);
+    });
+  }
+});

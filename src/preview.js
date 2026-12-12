@@ -117,6 +117,7 @@ class PreviewProvider {
   }
   invalidate() {
     this.revision++;
+    this.syntax = undefined;
     this.registry?.dispose();
     this.registry = undefined;
     this.loading = undefined;
@@ -239,7 +240,7 @@ class PreviewProvider {
     const { registry, languages, foundTheme, hasDefaultForeground, clientIssue, clientIncomplete } = await this.load();
     // Bound the actual whole-buffer read AFTER theme/client loading: a source
     // can grow while that await is outstanding, including INVALID inspection.
-    const { text, version } = readDocumentSnapshot(document, maxBytes),
+    const { text, version, contentHash } = readDocumentSnapshot(document, maxBytes),
       source = text.split(/\r\n|\r|\n/);
     const selectedLine = result.range.start.line;
     const first = Math.max(0, selectedLine - 8),
@@ -254,22 +255,50 @@ class PreviewProvider {
     const colors = registry.getColorMap();
     const lines = [];
     let state = tm.INITIAL;
-    let syntaxLimited = false;
+    let syntaxLimited = false, retrySyntax = false;
     const tokenDeadline = performance.now() + 250;
     // Bound prefix work for huge files; the status makes the approximation explicit.
     const tokenStart = Math.max(0, first - 5000);
-    for (let line = tokenStart; line < last; line++) {
+    // Keep one source context. Never cache snippets, highlights or stopped
+    // parses. A different truncated prefix must start with its own rule stack.
+    const uri = document.uri.toString();
+    let cache = this.syntax;
+    if (!cache || cache.uri !== uri || cache.version !== version || cache.contentHash !== contentHash ||
+        cache.grammar !== grammar || cache.language !== document.languageId || cache.start !== tokenStart) {
+      cache = { uri, version, contentHash, grammar, language: document.languageId,
+        start: tokenStart, entries: new Map(), bytes: 0 };
+      if (!this.disposed) this.syntax = cache;
+    }
+    let resume = tokenStart;
+    for (const [line, parsed] of cache.entries) {
+      if (line < first && line >= resume) {
+        resume = line + 1;
+        state = parsed.ruleStack;
+      }
+    }
+    for (let line = resume; line < last; line++) {
       const content = source[line] || '';
       let tokens = [{ text: content }];
       if (grammar && !syntaxLimited) {
-        if (content.length >= 20000 || performance.now() >= tokenDeadline) syntaxLimited = true;
+        if (content.length >= 20000) syntaxLimited = true;
+        else if (performance.now() >= tokenDeadline) syntaxLimited = retrySyntax = true;
         else {
-          // A stopped line contains an incomplete stack. Retrying from the
-          // original state allows cold grammar compilation without treating the
-          // remainder of the file as an unterminated string or comment.
-          let parsed = grammar.tokenizeLine2(content, state, 20);
-          if (parsed.stoppedEarly) parsed = grammar.tokenizeLine2(content, state, 100);
-          if (parsed.stoppedEarly) syntaxLimited = true;
+          let parsed = cache.entries.get(line);
+          if (!parsed) {
+            // Retry from the original stack, never a partially parsed line.
+            parsed = grammar.tokenizeLine2(content, state, 20);
+            if (parsed.stoppedEarly) parsed = grammar.tokenizeLine2(content, state, 100);
+            if (!parsed.stoppedEarly) {
+              cache.entries.set(line, parsed);
+              cache.bytes += parsed.tokens.byteLength;
+              while (cache.entries.size > 128 || cache.bytes > 256 * 1024) {
+                const oldest = cache.entries.keys().next().value;
+                cache.bytes -= cache.entries.get(oldest).tokens.byteLength;
+                cache.entries.delete(oldest);
+              }
+            }
+          }
+          if (parsed.stoppedEarly) syntaxLimited = retrySyntax = true;
           else {
             state = parsed.ruleStack;
             if (line >= first) {
@@ -306,7 +335,8 @@ class PreviewProvider {
       }
     }
     return {
-      uri: document.uri.toString(),
+      uri,
+      retrySyntax,
       name: path.basename(document.fileName),
       path: this.vscode.workspace.asRelativePath(document.uri),
       language: document.languageId,

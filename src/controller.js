@@ -17,6 +17,7 @@ const { diskBaselineFor, commonDiskBaseline, assertDiskBaseline, readStableDiskB
 const { bindDocumentAuthority, hasCurrentDocumentAuthority, observeDocumentSave,
   discardDocumentBaseline, prepareDiskBaseline, observeDocumentDelta, commitDiskObservation,
   captureDocumentAuthority, admitDocumentAuthority } = require('./source-authority');
+const { modalMessage, presentRow } = require('./ui/modal-state');
 const { getHtml } = require('./ui/html');
 const { FindTree } = require('./find-tree');
 const { FindPreview } = require('./find-preview');
@@ -508,6 +509,14 @@ class SearchController {
     panel.webview.onDidReceiveMessage((message) => {
       if (this.disposed || this.sessions.get(session.id) !== session || !session.panels.has(panel)) return;
       const generation = session.generation, lifetime = session.lifetimeRevision;
+      if (message?.type === 'ready' && message.incremental && typeof message.clientId === 'string') {
+        this.modalDeliveries ||= new WeakMap();
+        const previous = this.modalDeliveries.get(panel);
+        this.modalDeliveries.set(panel, {
+          clientId: message.clientId,
+          sequence: previous?.clientId === message.clientId ? previous.sequence : 0
+        });
+      }
       const delivery = this.message(session, message), operation = session.replacementOperation;
       void delivery.catch((error) => {
         if (!this.disposed && this.sessions.get(session.id) === session && session.panels.has(panel) &&
@@ -993,7 +1002,7 @@ class SearchController {
       void this.v.window.showErrorMessage(`JB Search: ${error.message}`);
     }
   }
-  snapshot(session) {
+  snapshot(session, includeResults = true) {
     const approval = approvalFor(session);
     return {
       id: session.id,
@@ -1013,29 +1022,7 @@ class SearchController {
       reviewSourceId: session.reviewSourceId,
       reviewAll: session.reviewAll,
       reviewMatchId: session.reviewMatchId,
-      results: session.results.map(
-        ({
-          id,
-          uri,
-          relativePath,
-          label,
-          range,
-          lineText,
-          previewMatchStart,
-          previewMatchEnd,
-          rootName, initialOrder, invalid, invalidReason, pending, unavailable, identityUnknown, resultRevision
-        }) => ({
-          id,
-          uri,
-          relativePath,
-          label,
-          range,
-          lineText,
-          previewMatchStart,
-          previewMatchEnd,
-          rootName, initialOrder, invalid, invalidReason, pending, unavailable, identityUnknown, resultRevision
-        })
-      ),
+      ...(includeResults ? { results: session.results.map(presentRow) } : {}),
       selectedId: session.selectedId,
       searching: session.searching,
       partial: session.partial,
@@ -1059,13 +1046,24 @@ class SearchController {
     // pending streaming-only update would be redundant.
     this.cancelStreamingUpdate(session);
     if (this.disposed || (this.sessions && this.sessions.get(session.id) !== session)) return;
-    const message = { type: 'state', state: this.snapshot(session) };
     if (session.layout === 'findWindow') {
-      this.findTree.update(message.state);
+      this.findTree.update(this.snapshot(session));
       return;
     }
+    let full, metadata;
     for (const panel of session.panels) {
-      void panel.webview.postMessage(message);
+      const delivery = this.modalDeliveries?.get(panel);
+      if (!delivery) {
+        full ||= { type: 'state', state: this.snapshot(session) };
+        void panel.webview.postMessage(full);
+        continue;
+      }
+      metadata ||= this.snapshot(session, false);
+      const message = modalMessage(delivery, metadata, session.results);
+      const reset = () => { delivery.rows = undefined; };
+      Promise.resolve(panel.webview.postMessage(message)).then(sent => {
+        if (!sent) reset();
+      }, reset);
     }
   }
   cancelStreamingUpdate(session, expected) {
@@ -1563,18 +1561,25 @@ class SearchController {
       }
       previewDocument = document;
       documentVersion = document.version;
-      const preview = await this.preview.render(
-        document,
-        result,
-        session.results.filter((match) => match.uri === result.uri),
-        { maxBytes: this.snapshotLimit() }
-      );
-      if (!live()) return;
-      for (const panel of session.panels)
-        void panel.webview.postMessage({ type: 'preview', preview: {
-          ...preview, id: result.id, generation, resultRevision, preserveScroll,
-          previewRevision: revision, previewRequestId
-        } });
+      // Deliver plain text immediately. A single retry can use warmed
+      // grammars and completed lines if the same selection is still live.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+          if (!live() || !session.panels.size) return;
+        }
+        const preview = await this.preview.render(
+          document, result, session.results.filter(match => match.uri === result.uri),
+          { maxBytes: this.snapshotLimit() }
+        );
+        if (!live()) return;
+        for (const panel of session.panels)
+          void panel.webview.postMessage({ type: 'preview', preview: {
+            ...preview, id: result.id, generation, resultRevision, preserveScroll: preserveScroll || attempt > 0,
+            previewRevision: revision, previewRequestId
+          } });
+        if (!preview?.retrySyntax) break;
+      }
     } catch (error) {
       if (live()) {
         session.notice = `Preview unavailable: ${error.message}`;

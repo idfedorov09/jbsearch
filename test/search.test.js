@@ -556,3 +556,66 @@ test('worker content hashes preserve individual UTF-16 code units', async (t) =>
   assert.equal(output.results[0].contentHash, contentHash(text));
   assert.notEqual(output.results[0].contentHash, contentHash('\ud801 cat'));
 });
+
+test('Open Editors narrows enumeration without overriding ignores or interpreting literal names as globs', async t => {
+  const root = await fixture(t, {
+    '.ignore': 'private/\n',
+    'public/src/a.js': 'needle', 'private/a.js': 'needle', 'other/a.js': 'needle',
+    'file[0].txt': 'needle', '.hidden': 'needle', 'noext': 'needle'
+  });
+  const engine = new SearchEngine();
+  t.after(() => engine.dispose());
+  for (const names of [
+    ['public/src/a.js', 'private/a.js', '.hidden', 'noext'],
+    ['file[0].txt', 'private/a.js']
+  ]) {
+    const documents = names.map(name => {
+      const fsPath = path.join(root, name);
+      return { fsPath, uri: pathToFileURL(fsPath).toString(), version: 1, isDirty: false };
+    });
+    const result = await engine.search(requestFor(root, {
+      documents, scope: { kind: 'openEditors' }, sourcePolicy: 'disk-clean-buffers-dirty'
+    }));
+    assert.equal(result.truncated, false);
+    assert.deepEqual(result.results.map(item => item.relativePath), names.filter(name => name !== 'private/a.js'));
+  }
+});
+
+test('disk search reads exact bytes around the probe boundary without splitting UTF-8', async t => {
+  const files = {};
+  for (const size of [0, 1, 8191, 8192, 8193, 16385])
+    files[size + '.js'] = 'x'.repeat(size) + '\u20acneedle';
+  const root = await fixture(t, files);
+  const out = await new SearchEngine().search(requestFor(root));
+  assert.equal(out.truncated, false);
+  assert.equal(out.results.length, Object.keys(files).length);
+  for (const row of out.results) {
+    assert.equal(row.contentHash, contentHash(files[row.relativePath]));
+    assert.equal(row.offset, Number.parseInt(row.relativePath) + 1);
+  }
+});
+
+test('Open Editors deduplicates path-only descriptors without suppressing disk reads', async t => {
+  const root = await fixture(t, { 'a.js': 'needle' });
+  const document = { fsPath: path.join(root, 'a.js'), version: 1, text: 'needle' };
+  for (const isDirty of [true, false]) {
+    const item = { ...document, isDirty };
+    const result = await new SearchEngine().search(requestFor(root, {
+      scope: { kind: 'openEditors' }, documents: [item, item], sourcePolicy: 'disk-clean-buffers-dirty'
+    }));
+    assert.equal(result.results.length, 1);
+    assert.equal(result.results[0].source, isDirty ? 'snapshot' : 'disk');
+  }
+});
+
+test('prefetched errors after the global match limit do not leak into diagnostics',
+  { skip: process.platform === 'win32' }, async t => {
+    const root = await fixture(t, { 'first.txt': 'needle needle', 'last.txt': 'needle' });
+    const executable = path.join(await fixture(t, {}), 'ordered-rg');
+    await fs.writeFile(executable,
+      `#!${process.execPath}\nprocess.stdout.write('first.txt\\0missing.txt\\0last.txt\\0');\n`, { mode: 0o755 });
+    const output = await new SearchEngine({ rgPath: executable }).search(requestFor(root, { maxResults: 1 }));
+    assert.equal(output.reason, 'limit');
+    assert.equal(output.stats.skippedFiles, 0);
+    assert.deepEqual(output.results.map(row => row.relativePath), ['first.txt']);
+  });
