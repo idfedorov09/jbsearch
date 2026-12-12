@@ -92,3 +92,25 @@ The totals exclude the three interrupted attempts.
 - [ ] Repeat with the sandbox enabled, on Windows, macOS and physical Remote
       SSH. Measure cold and warm searches independently on representative
       workspaces before drawing conclusions about interactive latency.
+
+## Pre-release verification
+
+On December 12, 2026, [PR #14](https://github.com/idfedorov09/jbsearch/pull/14)
+merged into beta as `08587d3b3ca3ec57577f1e48dceeb70d5000c9f0`.
+A clean clone of the candidate passed the syntax checks, 1,020 tests,
+41 strict OpenSpec checks, universal packaging and seven pre-release builds.
+
+- The seven [merge build artifacts](https://github.com/idfedorov09/jbsearch/actions/runs/49013933976)
+  were reproduced locally using the merge timestamp, UTC and umask 0022.
+  All SHA-256 values matched.
+- Both [Marketplace](https://github.com/idfedorov09/jbsearch/actions/runs/49013933821)
+  and [Open VSX](https://github.com/idfedorov09/jbsearch/actions/runs/49013933945)
+  published version 0.4.8. Open VSX initially failed on the universal package
+  and the exact record was absent. A retry of the failed job at the same
+  commit succeeded. The first failure's cause is unknown. A separate check
+  confirmed the identity, version, pre-release marker, platform and SHA-256
+  of all 14 records against the merge artifacts.
+- The 0.4.8 Linux x64 and universal artifacts each passed 25 automated
+  desktop checks on 1.143.1, 1.150.0 and 1.151.0 Insiders. These 150 checks
+  used the same Linux/Xvfb setup and sandbox exception described above.
+  The manual checklist and other platform limitations still apply.
