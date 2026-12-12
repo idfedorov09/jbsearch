@@ -81,9 +81,9 @@ async function directoryIsConsistent(handle, size, prefix, end, endPosition) {
   return ranges[0][0] === 0 && ranges.every((range, index) => !index || ranges[index - 1][1] <= range[0]);
 }
 
-async function isConfirmedZip(handle, size) {
+async function isConfirmedZip(handle, size, probe) {
   if (!Number.isSafeInteger(size) || size < 22) return false;
-  const prefix = (await readExactly(handle, 4, 0)).readUInt32LE(0);
+  const prefix = (probe ?? await readExactly(handle, 4, 0)).readUInt32LE(0);
   if (prefix !== LOCAL && prefix !== END) return false;
   const tailSize = Math.min(size, MAX_TAIL);
   const tailStart = size - tailSize;

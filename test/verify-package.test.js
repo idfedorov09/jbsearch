@@ -69,6 +69,7 @@ async function fixture(t, options = {}) {
   add('extension/bundled/jbsearch-client.vsix', options.badBundle ? Buffer.from('wrong') : bundle);
   for (const name of [
     'src/extension.js', 'src/controller.js', 'src/search/index.js', 'src/search/worker.js', 'src/search/matcher.js',
+    'src/search/ordered-reads.js', 'src/ui/modal-state.js',
     'src/search/zip.js', 'src/search/binary.js', 'src/search/diagnostics.js', 'src/preview.js', 'src/client-preview.js',
     'src/find-results.js', 'src/find-preview.js', 'src/find-tree.js', 'media/search.js', 'media/search.css',
     'node_modules/vscode-oniguruma/release/onig.wasm'
@@ -142,6 +143,8 @@ test('demonstration assets are excluded and README HTTPS references are preserve
 test('required runtime, dependency declarations, and bundled client fail closed', async t => {
   for (const options of [
     { omit: 'extension/src/search/worker.js' },
+    { omit: 'extension/src/search/ordered-reads.js' },
+    { omit: 'extension/src/ui/modal-state.js' },
     { omit: 'extension/node_modules/vscode-oniguruma/release/onig.wasm' },
     { omit: 'extension/node_modules/jsonc-parser/package.json' },
     { omit: 'extension/media/icon.png' },

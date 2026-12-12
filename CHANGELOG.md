@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.4.9 — 2026-12-12
+
+### Changed
+
+- Reduce repeated disk reads during workspace search and limit Open Editors
+  discovery to relevant files while respecting ignore rules.
+- Update the search window incrementally when results arrive or the selection
+  changes. A missing update triggers a fresh snapshot before replacement.
+- Reuse syntax highlighting for nearby matches and retry timed-out highlighting
+  once while the same result is selected.
+
+This stable release promotes the 0.4.8 pre-release. No settings changes are
+required. See the [release notes](docs/releases/v0.4.9.md) for measurements
+and testing limits.
+
+## 0.4.8 — pre-release
+
+### Changed
+
+- Overlap workspace file reads while preserving match and diagnostic order.
+- Narrow Open Editors discovery without bypassing ignore rules.
+- Send incremental updates when navigating or streaming modal results.
+- Reuse syntax highlighting for nearby matches and retry once after a timeout
+  if the same selection is still active.
+
+See the [pre-release notes](docs/releases/v0.4.8-beta.md) for testing scope
+and compatibility.
+
 ## 0.4.7 — 2026-11-14
 
 ### Changed

@@ -40,13 +40,36 @@
     render(hostState);
     send('update', { clientId, revision: nextRevision, patch: values });
   }
-  function receiveState(next) {
+  let sequence = 0, recovering = false;
+  function requestSnapshot() {
+    send('ready', { clientId, incremental: true });
+  }
+  function receiveState({ state: next, clientId: target, sequence: incoming, delta }) {
+    if (target && (target !== clientId || incoming <= sequence)) return;
+    if (delta) {
+      if (recovering) return;
+      const rows = hostState.results;
+      if (incoming !== sequence + 1 || next.id !== hostState.id ||
+          next.generation !== hostState.generation || delta.length !== rows.length ||
+          delta.edits.some(([index, row]) => rows[index]?.id !== row.id)) {
+        // Never attach a replacement approval to rows from another delivery.
+        recovering = true;
+        hostState = { ...hostState, results: [], actionBinding: null, selectedId: null };
+        render(hostState);
+        requestSnapshot();
+        return;
+      }
+      next.results = delta.edits.length || delta.append.length ? rows.concat(delta.append) : rows;
+      for (const [index, row] of delta.edits) next.results[index] = row;
+    }
     if (next.id === hostState.id &&
         (next.generation < hostState.generation ||
          (next.generation === hostState.generation && next.previewRevision < hostState.previewRevision)))
       return;
     const acknowledged = next.patchAcks?.[clientId] || 0;
     if (acknowledged < acknowledgedRevision) return;
+    if (incoming) sequence = incoming;
+    recovering = false;
     acknowledgedRevision = acknowledged;
     if (next.generation !== rerunGeneration || (!next.scopeStale && !next.needsRerun)) {
       rerunGeneration = undefined;
@@ -559,7 +582,7 @@
   new ResizeObserver(() => renderRows()).observe($('results'));
   window.addEventListener('message', (event) => {
     const message = event.data;
-    if (message.type === 'state') receiveState(message.state);
+    if (message.type === 'state') receiveState(message);
     else if (message.type === 'refreshRejected' && message.requestId === rerunRequestId &&
         message.generation === rerunGeneration) {
       rerunGeneration = undefined;
@@ -573,6 +596,6 @@
     }
   });
   $('shortcut').textContent = /Mac/.test(navigator.platform) ? '⌘↵' : 'Ctrl+↵';
-  send('ready', { clientId });
+  requestSnapshot();
   $('query').focus();
 })();

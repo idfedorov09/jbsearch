@@ -154,6 +154,7 @@ async function verifyPackage(filename, options = {}) {
   requireFile(files, 'extension/' + path.posix.normalize(manifest.main));
   for (const resource of [
     'src/controller.js', 'src/search/index.js', 'src/search/worker.js', 'src/search/matcher.js',
+    'src/search/ordered-reads.js', 'src/ui/modal-state.js',
     'src/search/zip.js', 'src/search/binary.js', 'src/search/diagnostics.js', 'src/preview.js', 'src/client-preview.js',
     'src/find-results.js', 'src/find-preview.js', 'src/find-tree.js',
     'media/search.js', 'media/search.css',
