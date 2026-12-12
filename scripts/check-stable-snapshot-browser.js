@@ -88,6 +88,24 @@ async function main() {
       window.addEventListener('message', acknowledge);
       window.postMessage({ type: 'state', state: value }, '*');
     }), snapshot);
+    const clientId = await page.evaluate(() => window.testMessages.find(x => x.type === 'ready').clientId);
+    const sendState = (sequence, snapshot, delta) => page.evaluate(
+      message => window.dispatchEvent(new MessageEvent('message', { data: message })),
+      { type: 'state', clientId, sequence, state: snapshot, delta });
+    const { results: rows, ...meta } = state;
+    await sendState(1, { ...state, results: rows.slice(0, 100) });
+    await sendState(2, meta, { length: 100, edits: [], append: rows.slice(100) });
+    assert.match(await page.locator('#count').innerText(), /150 matches in 150 files/);
+    await sendState(3, meta, { length: 150, edits: [[60, { ...rows[60], pending: true }]], append: [] });
+    assert.equal(await page.locator('#replaceAll').isDisabled(), true);
+    await sendState(5, meta, { length: 150, edits: [], append: [] });
+    assert.equal(await page.evaluate(() => window.testMessages.at(-1).type), 'ready');
+    assert.equal(await page.locator('#replaceAll').isDisabled(), true);
+    assert.equal(await page.locator('.result').count(), 0);
+    await sendState(6, state);
+    assert.equal(await page.locator('#replaceAll').isEnabled(), true);
+    await sendState(4, { ...state, results: [] });
+    assert.match(await page.locator('#count').innerText(), /150 matches/);
     await deliver(state);
     await page.waitForFunction(() => document.querySelector('#resultRows').children.length > 0);
     assert.equal(await page.locator('#rerunNotice').count(), 1);
