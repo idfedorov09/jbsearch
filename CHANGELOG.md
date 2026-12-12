@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.8 — pre-release
+
+### Changed
+
+- Overlap workspace file reads while preserving match and diagnostic order.
+- Narrow Open Editors discovery without bypassing ignore rules.
+- Send incremental updates when navigating or streaming modal results.
+- Reuse syntax highlighting for nearby matches and retry once after a timeout
+  if the same selection is still active.
+
+See the [pre-release notes](docs/releases/v0.4.8-beta.md) for testing scope
+and compatibility.
+
 ## 0.4.7 — 2026-11-14
 
 ### Changed
